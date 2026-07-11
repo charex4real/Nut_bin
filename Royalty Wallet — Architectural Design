@@ -1,0 +1,187 @@
+Royalty Wallet — Architectural Design
+Approach: Cron Job (4×/day), not point-of-redemption
+Reasoning:
+
+processRedemption() already does wallet credit, inventory, PV allocation, and rebates. Adding an upward matrix traversal there synchronously bloats a hot path and risks slowing the stockist's UX.
+The cron approach is async, retryable, and idempotent.
+You already have CronJob, CronJobLog, and CronSchedule models — the infrastructure is there.
+A 6-hour delay on royalty credit is acceptable for a bonus; it is not acceptable on a stockist's redemption confirmation.
+Database Schema
+1. royalty_members — admin-managed enrollment table
+
+Column	Type	Notes
+id	bigint PK	
+user_id	bigint FK → users	unique
+percentage	decimal(5,2)	e.g. 5.00 = 5%
+is_active	boolean	default true
+added_by	bigint FK → admins	audit trail
+notes	text, nullable	admin memo
+created_at / updated_at	timestamps	
+2. royalty_transactions — one row per royalty credit event
+
+Column	Type	Notes
+id	bigint PK	
+user_id	bigint FK → users	the royalty recipient
+downline_user_id	bigint FK → users	who made the purchase
+order_id	bigint FK → orders	the triggering order
+invoice_redemption_id	bigint FK → invoice_redemptions	the specific redemption event
+product_id	bigint FK → products	the redeemed product
+cost_price	decimal(10,2)	snapshot of cost_price at processing time
+percentage	decimal(5,2)	snapshot of percentage at processing time
+amount	decimal(10,2)	actual royalty = cost_price × percentage / 100
+status	tinyint	0 = pending, 1 = credited
+processed_at	timestamp, nullable	when wallet was credited
+created_at / updated_at	timestamps	
+Unique constraint: (user_id, invoice_redemption_id, product_id)
+This is the primary double-credit guard. Even if the cron runs twice, the DB rejects the duplicate insert.
+
+3. Alter users table — add one column
+
+
+royalty_wallet  decimal(10,2)  default 0
+Follows the existing pattern of balance, product_wallet, stockist_rebate, etc. $user->royalty_wallet works out of the box.
+
+4. Alter invoice_redemptions table — add one column
+
+
+royalty_processed_at  timestamp  nullable
+The cron queries WHERE royalty_processed_at IS NULL. Once processed, this is stamped. This is the second layer of double-processing prevention (faster than scanning royalty_transactions for every row).
+
+Application Layer Structure
+
+app/
+├── Models/
+│   ├── RoyaltyMember.php
+│   └── RoyaltyTransaction.php
+│
+├── Services/
+│   └── RoyaltyService.php              ← all royalty logic lives here
+│
+├── Console/
+│   └── Commands/
+│       └── ProcessRoyaltiesCommand.php ← artisan royalties:process
+│
+└── Http/Controllers/
+    ├── Admin/
+    │   └── AdminRoyaltyController.php  ← enroll/edit/deactivate members
+    └── User/
+        └── RoyaltyController.php       ← view wallet + transaction history
+RoyaltyService — contract
+
+class RoyaltyService
+{
+    /**
+     * Walk the Matrix parent chain upward from $user.
+     * Returns the first (nearest) ancestor who is an active royalty member.
+     * Returns null if no royalty member exists in the upline.
+     */
+    public function findNearestRoyaltyAncestor(User $user): ?RoyaltyMember;
+
+    /**
+     * Main entry point for the cron.
+     * For each redeemed item in the redemption, find the buyer's royalty ancestor,
+     * calculate the bonus, guard against duplicates, credit the wallet.
+     */
+    public function processRedemption(InvoiceRedemption $redemption): void;
+
+    /**
+     * Check the unique constraint before inserting — belt-and-suspenders guard.
+     */
+    public function alreadyProcessed(int $userId, int $redemptionId, int $productId): bool;
+
+    /**
+     * Credit $user->royalty_wallet and write the RoyaltyTransaction record.
+     */
+    private function creditRoyalty(RoyaltyMember $member, array $context): void;
+}
+Upward Search Algorithm
+The Matrix table is a binary tree (parent_id → parent Matrix row, left/right → child user IDs). Searching upward means following parent_id links.
+
+
+buyer → matrix.parent_id → grandparent → great-grandparent → … → root
+
+At each node: is this node's user_id in royalty_members (is_active = 1)?
+  YES → stop, this is the royalty recipient
+  NO  → continue upward
+  NULL parent_id → no royalty member in upline, skip
+This is O(depth) — binary MLM trees are typically shallow (log₂ of member count), so this is fast.
+
+
+// Pseudocode — RoyaltyService::findNearestRoyaltyAncestor()
+$matrix = $user->userMatrix;
+if (!$matrix) return null;
+
+$royaltyUserIds = RoyaltyMember::where('is_active', true)->pluck('user_id');
+
+$current = Matrix::find($matrix->parent_id);
+while ($current !== null) {
+    if ($royaltyUserIds->contains($current->user_id)) {
+        return RoyaltyMember::where('user_id', $current->user_id)->first();
+    }
+    $current = $current->parent_id
+        ? Matrix::find($current->parent_id)
+        : null;
+}
+return null;
+Optimization: Cache $royaltyUserIds for the duration of a single cron run, not per-lookup. One DB query serves the whole batch.
+
+ProcessRoyaltiesCommand — cron logic
+
+artisan royalties:process
+
+1. Load all active royalty member user_ids into memory (one query)
+2. Query: invoice_redemptions WHERE royalty_processed_at IS NULL
+   (chunked, e.g. 100 at a time)
+3. For each redemption:
+   a. Get the buyer (redemption.user_id)
+   b. Walk buyer's matrix upward → find nearest royalty ancestor
+   c. If found:
+      - For each product in redemption.redeemed_items:
+        i.  Check alreadyProcessed() guard
+        ii. amount = product.cost_price × member.percentage / 100
+        iii. INSERT royalty_transactions (status=pending)
+        iv. INCREMENT user.royalty_wallet
+        v.  UPDATE royalty_transactions SET status=1, processed_at=now()
+   d. UPDATE invoice_redemptions SET royalty_processed_at = now()
+4. Log run to CronJobLog
+Wrap step 3 in a DB transaction per redemption — if anything fails, the wallet is not partially credited and royalty_processed_at stays NULL (so it retries next run).
+
+Scheduling
+In app/Console/Kernel.php:
+
+
+$schedule->command('royalties:process')->cron('0 */6 * * *'); // 4× per day
+Admin Routes & Controller
+Action	Method	Endpoint
+List royalty members	GET	admin/royalty/members
+Add member	POST	admin/royalty/members
+Edit percentage / deactivate	PATCH	admin/royalty/members/{id}
+View royalty transaction log	GET	admin/royalty/transactions
+User Routes & Controller
+Action	Method	Endpoint
+Royalty wallet balance + history	GET	user/royalty
+The wallet balance is simply $user->royalty_wallet. History is a paginated query on royalty_transactions filtered by user_id.
+
+Helper function to add to helpers.php
+
+royaltyTransaction(User $user, float $amount, string $trx, string $details)
+Follows the existing pattern of stockistTransaction(), stockistRebateTransaction() — logs to Transaction with remark = 'Royalty_bonus' and updates post_balance.
+
+What is NOT changed
+processRedemption() in StockistController — untouched. The cron reads from invoice_redemptions after the fact.
+Existing wallet fields, bonus logic, matrix structure — all untouched.
+No inline styles; no blade changes needed at the design stage.
+Summary of new artifacts
+Artifact	Purpose
+Migration: create_royalty_members_table	Enrollment config
+Migration: create_royalty_transactions_table	Audit + idempotency
+Migration: add_royalty_wallet_to_users_table	$user->royalty_wallet column
+Migration: add_royalty_processed_at_to_invoice_redemptions_table	Cron state flag
+Model: RoyaltyMember	Admin-managed enrollments
+Model: RoyaltyTransaction	Per-product royalty log
+Service: RoyaltyService	All business logic, isolated from controllers
+Command: ProcessRoyaltiesCommand	Cron entry point
+Controller: AdminRoyaltyController	Admin CRUD for members
+Controller: RoyaltyController (User)	Read-only wallet view
+Helper: royaltyTransaction()	Consistent transaction logging
+Let me know when to implement.

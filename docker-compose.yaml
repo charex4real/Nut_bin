@@ -1,0 +1,86 @@
+
+services:
+    # PHP Service container 
+    nutrylife_app:
+        build:
+            args:
+                user: nutrylife_user
+                uid: 1000
+            context: ./
+            dockerfile: Dockerfile
+        image: nutrylife_app_image
+        container_name: nutrylife_app
+        restart: unless-stopped
+        depends_on:
+            -   nutrylife_app_mysql
+
+        working_dir: /var/www
+        volumes:
+            -   ./:/var/www
+            -   ./docker-compose/php/local.ini:/usr/local/etc/php/conf.d/local.ini
+        networks:
+            - nutrylife_app_network
+    #nginx service
+    nutrylife_webserver:
+        platform: linux/amd64
+        image: nginx:alpine
+        container_name: nutrylife_webserver_container
+        restart: unless-stopped
+        ports:
+            - "6163:80"
+        depends_on:
+            -  nutrylife_app
+        volumes:
+            -   ./:/var/www
+            - ./docker-compose/nginx/:/etc/nginx/conf.d
+       
+        networks:
+            - nutrylife_app_network
+    #mysql service
+    nutrylife_app_mysql:
+        image: mariadb:10.11
+        container_name: nutrylife_app1_mysql_container
+        restart: unless-stopped
+        ports:
+             - "3339:3306"
+        environment:
+            MYSQL_ROOT_PASSWORD: password
+            MYSQL_DATABASE: nutrylife_db
+            MYSQL_USER: nutrylife_user
+            MYSQL_PASSWORD: password
+        volumes:
+            -   nutrylife_mysql_data:/var/lib/mysql
+            -   ./docker-compose/mysql/my.cnf:/etc/mysql/conf.d/my.cnf
+
+        networks:
+            - nutrylife_app_network
+    nutrylife_phpmyadmin:
+        image: phpmyadmin:5.2.1-apache
+        container_name: nutrylife_phpmyadmin_container
+        restart: unless-stopped
+        ports:
+           -   "8387:80"
+        environment:
+            PMA_HOST: nutrylife_app_mysql
+            PMA_PORT: 3306
+            PMA_USER: root
+            PMA_PASSWORD: password
+        depends_on:
+            -   nutrylife_app_mysql
+        networks:
+            - nutrylife_app_network
+    nutrylife_redis:
+        image: redis:7.2-alpine
+        container_name: nutrylife_redis_container
+        ports:
+            -  "7378:6379"
+        networks:
+            - nutrylife_app_network
+    
+volumes:
+    nutrylife_mysql_data:
+        driver: local
+    
+networks:
+    nutrylife_app_network:
+        driver: bridge

@@ -1,0 +1,54 @@
+Royalty System — Investigation Report
+Critical Bugs
+1. order_id will crash on orphaned invoices
+
+In creditMemberForRedemption():
+
+
+$orderId = optional($redemption->invoice)->order_id; // → NULL if invoice deleted
+The royalty_transactions migration declares order_id as NOT NULL with a FK constraint. Any redemption whose invoice record is missing will throw a DB error inside the transaction, killing credit for all other products in that redemption. Fix: make order_id nullable in the migration.
+
+2. post_balance in transaction log is always stale
+
+In logTransaction():
+
+
+$transaction->post_balance = $recipient->royalty_wallet; // reads the OLD in-memory value
+$recipient->increment('royalty_wallet', $amount) updates the DB row but does not update the PHP object. The transaction history will show the balance before the credit on every row. Fix: refresh the model after increment, or manually add $amount to the in-memory value.
+
+3. Race condition between alreadyProcessed() and the INSERT
+
+alreadyProcessed() is checked before the DB transaction opens. If two cron runs overlap (or two HTTP triggers fire simultaneously), both can pass the check, both enter the transaction, and the second INSERT will throw a unique constraint violation — unwinding the entire DB transaction and losing all other credits in that redemption batch. The DB constraint protects data integrity but the exception is unhandled. Fix: catch the unique constraint exception inside the loop and continue.
+
+Important Issues
+4. Dead royalty_processed_at column
+
+The column still exists on invoice_redemptions, is in $fillable/$casts, has its own migration, and InvoiceRedemption::isRoyaltyProcessed() method references it — but nothing in the service reads or writes it anymore. This will confuse any developer reading the model. Either drop it (new migration) or add a clear doc block stating it is unused.
+
+5. No access guard on the user royalty wallet route
+
+GET /royalty/wallet is available to any authenticated user. A non-enrolled user visiting the page will see a zero balance with no context. isRoyaltyMember() is checked in the sidebar to show/hide the link, but the route itself has no middleware guard. Any user who knows the URL can access it. Fix: add an abort_unless(auth()->user()->isRoyaltyMember(), 403) check in RoyaltyController::wallet().
+
+6. Missing database index on invoice_redemptions.redeemed_at
+
+Every cron run executes whereDate('redeemed_at', today()) across the table. Without an index on redeemed_at this is a full table scan. As redemptions grow over months this will degrade significantly. Fix: add a migration with $table->index('redeemed_at').
+
+7. status = 0 (pending) is dead code
+
+The service always creates RoyaltyTransaction with status = 1, processed_at = now() in a single write. The pending scope, the "Pending" badge in both admin and user views, and the scopePending() method on the model all reference a state that can never occur. This is misleading. Fix: either remove the status column and simplify to just a timestamp, or at minimum add a comment that status = 0 is reserved for future use.
+
+8. Multiple Transaction log rows per redemption
+
+If a redemption contains 3 products, logTransaction() fires 3 times — creating 3 separate rows in the transactions table with 3 different TRX codes for what is logically one event. The user's transaction history page will show 3 entries for a single stockist visit. Recommendation: accumulate the total amount across all items in a redemption and write one Transaction row per redemption, not per product line.
+
+Summary Table
+#	Severity	Issue	Fix Needed
+1	Critical	order_id NOT NULL crash when invoice missing	Make order_id nullable in migration
+2	Critical	post_balance always stale in transaction log	$recipient->refresh() after increment()
+3	Critical	Race condition: unhandled unique constraint exception	Try/catch around RoyaltyTransaction::create()
+4	Important	Dead royalty_processed_at column confuses codebase	Drop column or add clear doc
+5	Important	No access guard on /royalty/wallet route	abort_unless(isRoyaltyMember(), 403)
+6	Important	No index on redeemed_at — full table scan each run	New migration adding the index
+7	Minor	status = 0 pending state is unreachable dead code	Simplify or document
+8	Minor	3 Transaction log rows for 1 redemption with 3 products	Sum and write one row per redemption
+Do you want me to fix all of these, or prioritise specific ones?

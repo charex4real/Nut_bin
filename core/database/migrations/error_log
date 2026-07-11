@@ -1,0 +1,16 @@
+[20-May-2026 16:14:03 UTC] PHP Fatal error:  Uncaught Error: Class "Illuminate\Database\Migrations\Migration" not found in /home/nutropgs/public_html/core/database/migrations/2025_09_20_071836_create_user_matches_table.php:7
+Stack trace:
+#0 {main}
+  thrown in /home/nutropgs/public_html/core/database/migrations/2025_09_20_071836_create_user_matches_table.php on line 7
+[20-May-2026 16:14:03 UTC] PHP Fatal error:  Uncaught Error: Class "Illuminate\Database\Migrations\Migration" not found in /home/nutropgs/public_html/core/database/migrations/2025_09_20_071836_create_user_matches_table.php:7
+Stack trace:
+#0 {main}
+  thrown in /home/nutropgs/public_html/core/database/migrations/2025_09_20_071836_create_user_matches_table.php on line 7
+[20-May-2026 16:14:05 UTC] PHP Fatal error:  Uncaught Error: Class "Illuminate\Database\Migrations\Migration" not found in /home/nutropgs/public_html/core/database/migrations/2025_09_20_071836_create_user_matches_table.php:7
+Stack trace:
+#0 {main}
+  thrown in /home/nutropgs/public_html/core/database/migrations/2025_09_20_071836_create_user_matches_table.php on line 7
+[20-May-2026 16:14:07 UTC] PHP Fatal error:  Uncaught Error: Class "Illuminate\Database\Migrations\Migration" not found in /home/nutropgs/public_html/core/database/migrations/2025_09_20_071836_create_user_matches_table.php:7
+Stack trace:
+#0 {main}
+  thrown in /home/nutropgs/public_html/core/database/migrations/2025_09_20_071836_create_user_matches_table.php on line 7
